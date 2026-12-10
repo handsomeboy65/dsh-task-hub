@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict'
-import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises'
+import { mkdtemp, mkdir, readFile, readdir, realpath, rm, stat, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
-import test, { after } from 'node:test'
+import test, { after, afterEach } from 'node:test'
 
 import { gitExec, tempRepo } from './helpers.js'
 
@@ -20,6 +20,8 @@ try {
   os.homedir = home
 }
 after(() => rm(dataHome, { recursive: true, force: true }))
+const hostDisposers = []
+afterEach(() => hostDisposers.splice(0).forEach((dispose) => dispose()))
 
 const STORY_ID = '101'
 const ZENTAO_STORY = { id: 'story-101', remoteId: '101', source: 'zentao', projectId: '7', kind: 'story', name: '禅道任务' }
@@ -33,6 +35,7 @@ function trackerFetch(url) {
         Story: {
           id,
           name: 'TAPD ' + id,
+          description: '<p>TAPD 需求正文</p>',
           status,
           v_status: vStatus,
           completed: status === 'closed' ? '2026-11-12' : '',
@@ -94,12 +97,15 @@ function trackerFetch(url) {
   throw new Error('Unexpected tracker request: ' + hostname + pathname)
 }
 
-function setupHost({ secrets = {}, items = [], workspace } = {}) {
+function setupHost({ secrets = {}, items = [], workspace, fileUploads, prompt, listError = false } = {}) {
   const workspaces = new Map(workspace ? [[workspace.id, workspace]] : [])
   const routes = new Map()
   const created = []
-  const behavior = { listError: false, attachError: false }
+  const createCalls = []
+  const renamed = []
+  const behavior = { listCalls: 0, listError, attachError: false, createError: false, renameError: false }
   const services = {
+    ...(fileUploads ? { fileUploads } : {}),
     connection: { fetch: { register(route) { routes.set(route.path, route.fetch) } } },
     workspaceRegistry: {
       list: () => [...workspaces.values()],
@@ -126,23 +132,35 @@ function setupHost({ secrets = {}, items = [], workspace } = {}) {
     },
     sessionController: {
       async list() {
+        behavior.listCalls += 1
         if (behavior.listError) throw new Error('temporary listing failure')
         return { items }
       },
       async create({ workspaceId }) {
+        if (behavior.createError) throw new Error('test create failure')
+        createCalls.push(workspaceId)
         const id = 'new-' + (created.length + 1)
         items.push({ sessionId: id, blank: true, cwd: workspaces.get(workspaceId).path })
         created.push(id)
         return { sessionId: id }
       },
-      async rename() {},
-      async prompt() { assert.fail('a draft should not be sent') },
+      async rename(payload) {
+        if (behavior.renameError) throw new Error('test rename failure')
+        renamed.push(payload)
+      },
+      prompt: prompt ?? (async () => assert.fail('a draft should not be sent')),
     },
   }
+  const disposers = []
+  const dispose = () => disposers.splice(0).forEach((cleanup) => cleanup())
+  hostDisposers.push(dispose)
   host.apply({
     get: (name) => services[name],
     inject(_keys, effect) { effect(this) },
-    effect: (effect) => effect(),
+    effect(effect) {
+      const cleanup = effect()
+      if (typeof cleanup === 'function') disposers.push(cleanup)
+    },
   })
   const request = (route, body = {}) => routes.get('/api/task-hub/' + route)(new Request('http://localhost', {
     method: 'POST', body: JSON.stringify(body),
@@ -153,8 +171,290 @@ function setupHost({ secrets = {}, items = [], workspace } = {}) {
     assert.equal(result.ok, true, result.error?.message)
     return result.value
   }
-  return { behavior, created, request, call, value }
+  return { behavior, created, createCalls, renamed, request, call, value, dispose }
 }
+
+test('storage preview inventories backup references, draft versions and local Git status without writes', async (t) => {
+  const temp = await tempRepo()
+  const repo = await realpath(temp)
+  const worktree = path.join(repo, '..', `${path.basename(repo)}-linked`)
+  t.after(() => Promise.all([repo, worktree].map((target) => rm(target, { recursive: true, force: true }))))
+  await gitExec(repo, ['worktree', 'add', '-b', 'feature', worktree, 'main'])
+  await gitExec(worktree, ['branch', '--set-upstream-to=main'])
+  await gitExec(worktree, ['commit', '--allow-empty', '-m', 'feature commit'])
+  await writeFile(path.join(worktree, 'a.txt'), 'unsaved work')
+
+  const backupRoot = path.join(store.DATA_DIR, 'backups')
+  const draftRoot = path.join(store.DATA_DIR, 'drafts')
+  const before = await store.loadState()
+  t.after(async () => {
+    await store.saveState(before)
+    await Promise.all([backupRoot, draftRoot].map((target) => rm(target, { recursive: true, force: true })))
+  })
+  const [olderBackup, newerBackup, incompleteBackup] = ['older', 'newer', 'incomplete'].map((name) => path.join(backupRoot, name))
+  for (const [index, directory] of [olderBackup, newerBackup, incompleteBackup].entries()) {
+    const files = path.join(directory, 'files')
+    await mkdir(files, { recursive: true })
+    if (directory !== incompleteBackup) await writeFile(path.join(files, 'a.txt'), 'backup contents')
+    await writeFile(path.join(directory, 'manifest.json'), JSON.stringify({
+      repoRoot: repo, files: ['a.txt'], createdAt: `2026-12-0${index === 2 ? 1 : index + 2}T00:00:00Z`,
+    }))
+  }
+  const draftId = '12345678-1234-1234-1234-123456789abc'
+  const files = [{ name: 'example.txt', data: Buffer.from('attachment') }]
+  const assets = await drafts.saveDraftAssets({ sessionId: 'dispatch', files })
+  await drafts.saveDraftAssets({ sessionId: 'dispatch', draftId, files })
+  await drafts.saveDraftAssets({ sessionId: 'project', projectSession: true, files })
+  await store.saveState({ story: {
+    sessionId: 'dispatch', repoPath: repo, worktreePath: worktree, branch: 'feature', baseBranch: 'main', backupDir: newerBackup,
+    draft: { draftId, assets }, previousSessions: [{ sessionId: 'earlier', branch: 'previous', backupDir: olderBackup }],
+  } })
+  const state = await readFile(store.STATE_FILE)
+  const indexPath = path.resolve(worktree, (await gitExec(worktree, ['rev-parse', '--git-path', 'index'])).trim())
+  const indexBefore = await stat(indexPath)
+  const item = { sessionId: 'dispatch', running: false }
+  const items = [item]
+  const host = setupHost({ items, workspace: { id: 'repo', path: repo, sessionIds: [] } })
+  const preview = await host.value('storage')
+
+  const older = preview.backups.find((entry) => entry.directory === olderBackup)
+  const newer = preview.backups.find((entry) => entry.directory === newerBackup)
+  const incomplete = preview.backups.find((entry) => entry.directory === incompleteBackup)
+  assert.equal(newer.complete, true)
+  assert.equal(newer.workspaceRegistered, true)
+  assert.equal(newer.currentReferences, 1)
+  assert.equal(newer.latest, true)
+  assert.equal(older.historyReferences, 1)
+  assert.equal(older.branch, 'previous')
+  assert.ok(newer.duplicateGroup)
+  assert.equal(older.duplicateGroup, newer.duplicateGroup)
+  assert.equal(incomplete.complete, false)
+  assert.equal(incomplete.duplicateGroup, undefined)
+  assert.deepEqual(preview.drafts.map(({ kind, draftId: id, referenced }) => [kind, id, referenced]).sort(), [
+    ['dispatch', null, false], ['project', null, false], ['revision', draftId, true],
+  ])
+  assert.equal(preview.drafts.find((entry) => entry.draftId === draftId).cleanup, 'active-unknown')
+  const project = preview.drafts.find((entry) => entry.kind === 'project')
+  assert.equal(project.activeDraftId, null)
+  assert.equal(project.cleanup, 'active')
+  assert.equal(preview.worktrees.length, 1)
+  const [{ registered, dirty, unmerged, upstream, ahead, behind }] = preview.worktrees
+  assert.deepEqual({ registered, dirty, unmerged, upstream, ahead, behind }, {
+    registered: true, dirty: true, unmerged: 1, upstream: 'main', ahead: 1, behind: 0,
+  })
+  assert.ok(preview.totalBytes >= preview.stateBytes)
+  assert.deepEqual(await readFile(store.STATE_FILE), state)
+  assert.equal((await stat(indexPath)).mtimeMs, indexBefore.mtimeMs)
+  assert.equal(await readFile(path.join(worktree, 'a.txt'), 'utf8'), 'unsaved work')
+  assert.deepEqual((await readdir(path.join(draftRoot, 'project'))).sort(), ['0.bin', 'manifest.json'])
+  assert.equal(await readFile(path.join(olderBackup, 'files', 'a.txt'), 'utf8'), 'backup contents')
+  assert.equal(host.created.length, 0)
+
+  const retiredId = 'a2345678-1234-1234-1234-123456789abc'
+  const recentId = 'b2345678-1234-1234-1234-123456789abc'
+  const unknownId = 'c2345678-1234-1234-1234-123456789abc'
+  for (const id of [retiredId, recentId, unknownId]) await drafts.saveDraftAssets({ sessionId: 'dispatch', draftId: id, files })
+  const marked = {
+    ...JSON.parse(state).story, activeDraftId: draftId,
+    retiredDrafts: { [retiredId]: Date.now() - 48 * 60 * 60_000, [recentId]: Date.now() },
+  }
+  await store.saveState({ story: marked })
+  const markedBytes = await readFile(store.STATE_FILE)
+  const reasons = async () => Object.fromEntries((await host.value('storage', { refreshDrafts: true })).drafts
+    .filter((entry) => entry.sessionId === 'dispatch').map((entry) => [entry.draftId, entry.cleanup]))
+  assert.deepEqual(await reasons(), {
+    null: 'root', [draftId]: 'active', [retiredId]: 'candidate', [recentId]: 'grace-period', [unknownId]: 'retirement-unknown',
+  })
+  item.running = true
+  assert.equal((await reasons())[retiredId], 'running')
+  items.length = 0
+  assert.equal((await reasons())[retiredId], 'session-unknown')
+  assert.deepEqual(await readFile(store.STATE_FILE), markedBytes)
+  items.push({ ...item, running: false })
+  await store.saveState({ story: { ...marked, pendingDraft: { draftId: unknownId } } })
+  assert.equal((await reasons())[retiredId], 'pending-activation')
+  assert.equal(await readFile(path.join(draftRoot, 'dispatch', 'revisions', retiredId, '0.bin'), 'utf8'), 'attachment')
+})
+
+test('session route creates a workspace session without touching dispatch state', async () => {
+  const workspace = { id: 'w1', title: 'Repo', path: '/tmp/task-hub-repo', sessionIds: [] }
+  const host = setupHost({ workspace })
+  const before = await store.loadState()
+
+  const value = await host.value('session', { workspaceId: 'w1', title: '  测试   会话  ' })
+  assert.equal(value.sessionId, 'new-1')
+  assert.equal(value.workspaceId, 'w1')
+  assert.equal(value.path, workspace.path)
+  assert.equal(value.title, '测试 会话')
+  assert.equal(value.titleApplied, true)
+  assert.deepEqual(host.created, ['new-1'])
+  assert.deepEqual(host.renamed, [{ sessionId: 'new-1', title: '测试 会话' }])
+  assert.deepEqual(await store.loadState(), before)
+})
+
+test('session route validates the workspace and keeps the session when rename fails', async () => {
+  const host = setupHost({ workspace: { id: 'w1', title: 'Repo', path: '/tmp/task-hub-repo', sessionIds: [] } })
+
+  const missing = await host.call('session', {})
+  assert.equal(missing.ok, false)
+  assert.equal(missing.error.code, 'session/missing-workspace')
+
+  const unknown = await host.call('session', { workspaceId: 'missing' })
+  assert.equal(unknown.ok, false)
+  assert.equal(unknown.error.code, 'session/unknown-workspace')
+
+  host.behavior.renameError = true
+  const value = await host.value('session', { workspaceId: 'w1', title: '不会生效' })
+  assert.equal(value.sessionId, 'new-1')
+  assert.equal(value.titleApplied, false)
+  assert.deepEqual(host.created, ['new-1'])
+})
+
+test('session route reports a host create failure', async () => {
+  const host = setupHost({ workspace: { id: 'w1', title: 'Repo', path: '/tmp/task-hub-repo', sessionIds: [] } })
+  host.behavior.createError = true
+  const result = await host.call('session', { workspaceId: 'w1' })
+  assert.equal(result.ok, false)
+  assert.equal(result.error.code, 'session/create-failed')
+  assert.match(result.error.message, /test create failure/)
+})
+
+test('task sessions include source files and screenshots without invoking Git or replacing dispatch state', async (t) => {
+  const repo = await tempRepo()
+  t.after(() => rm(repo, { recursive: true, force: true }))
+  const root = (await gitExec(repo, ['rev-parse', '--show-toplevel'])).trim()
+  await writeFile(path.join(repo, 'a.txt'), 'uncommitted change\n')
+  await writeFile(path.join(repo, 'notes.txt'), 'untracked notes\n')
+  const gitSnapshots = () => Promise.all([
+    gitExec(repo, ['status', '--porcelain=v1']),
+    gitExec(repo, ['branch', '--show-current']),
+    gitExec(repo, ['stash', 'list']),
+    gitExec(repo, ['worktree', 'list', '--porcelain']),
+  ])
+  const beforeGit = await gitSnapshots()
+  const history = { 'zentao:story-101': { sessionId: 'original', branch: 'feature/original' } }
+  await store.saveState(history)
+  await store.saveSettings({
+    zentao: { baseUrl: 'https://zentao.example.test', account: 'account', containerIds: ['7'] },
+  })
+  const host = setupHost({
+    secrets: { TAPD_API_TOKEN: 'fake-tapd-token', ZENTAO_PASSWORD: 'fake-zt-password' },
+    workspace: {
+      id: 'selected', path: root, sessionIds: [],
+      async attachSession(sessionId) { this.sessionIds.push(sessionId) },
+    },
+  })
+  const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jqFcAAAAASUVORK5CYII=', 'base64')
+  const tapdData = (data) => Response.json({ status: 1, data })
+  const servedBytes = new Map([
+    ['/9', Buffer.from('child attachment')],
+    ['/10', Buffer.from('parent attachment')],
+    ['/shot.png', png],
+  ])
+  let failDownload = false
+  t.mock.method(globalThis, 'fetch', async (url) => {
+    const { hostname, pathname, searchParams } = new URL(url)
+    if (hostname === 'files.test') {
+      const bytes = servedBytes.get(pathname)
+      assert.ok(bytes, `unexpected asset ${pathname}`)
+      return failDownload
+        ? new Response(null, { status: 503 })
+        : new Response(bytes, { headers: { 'content-type': pathname.endsWith('.png') ? 'image/png' : 'application/octet-stream' } })
+    }
+    if (hostname === 'api.tapd.cn') {
+      if (pathname === '/stories' && searchParams.get('id') === STORY_ID) {
+        return tapdData([{ Story: {
+          id: STORY_ID, parent_id: '102', name: 'TAPD 101',
+          description: '<p>TAPD 需求正文</p><img src="https://www.tapd.cn/files/get_image?image_path=shot.png">',
+        } }])
+      }
+      if (pathname === '/stories' && searchParams.get('id') === '102') {
+        return tapdData([{ Story: { id: '102', name: '父需求' } }])
+      }
+      if (pathname === '/attachments') {
+        const parent = searchParams.get('entry_id') === '102'
+        return tapdData([{ Attachment: { id: parent ? '10' : '9', filename: parent ? '父需求.xlsx' : '子需求.pdf' } }])
+      }
+      if (pathname === '/attachments/down') {
+        return tapdData({ Attachment: { download_url: `https://files.test/${searchParams.get('id')}` } })
+      }
+      if (pathname === '/files/get_image') {
+        assert.equal(searchParams.get('image_path'), 'https://www.tapd.cn/files/get_image?image_path=shot.png')
+        return tapdData({ Attachment: { download_url: 'https://files.test/shot.png' } })
+      }
+    }
+    if (hostname === 'zentao.example.test' && pathname.endsWith('/stories/101')) {
+      const story = await trackerFetch(url).json()
+      return Response.json({ ...story, spec: `${story.spec}<img src="data:image/png;base64,${png.toString('base64')}">` })
+    }
+    return trackerFetch(url)
+  })
+
+  const tapdStory = { id: STORY_ID, source: 'tapd', projectId: '42', name: 'Old snapshot' }
+  const zentaoStory = { ...ZENTAO_STORY, url: 'https://zentao.example.test/story-view-101.html' }
+  const tracePath = path.join(dataHome, 'session-git-trace')
+  const oldTrace = process.env.GIT_TRACE
+  let tapd, zentao
+  try {
+    process.env.GIT_TRACE = tracePath
+    tapd = await host.value('session', { workspaceId: 'selected', story: tapdStory })
+    zentao = await host.value('session', { workspaceId: 'selected', story: zentaoStory })
+  } finally {
+    if (oldTrace === undefined) delete process.env.GIT_TRACE
+    else process.env.GIT_TRACE = oldTrace
+  }
+  await assert.rejects(readFile(tracePath), { code: 'ENOENT' })
+  assert.deepEqual(await gitSnapshots(), beforeGit)
+  assert.equal(await readFile(path.join(root, 'a.txt'), 'utf8'), 'uncommitted change\n')
+  assert.equal(await readFile(path.join(root, 'notes.txt'), 'utf8'), 'untracked notes\n')
+  assert.deepEqual(await store.loadState(), history)
+  assert.deepEqual(host.createCalls, ['selected', 'selected'])
+  assert.equal(tapd.workspaceId, 'selected')
+  assert.equal(zentao.workspaceId, 'selected')
+  assert.notEqual(tapd.sessionId, zentao.sessionId)
+  assert.match(tapd.draft.text, /TAPD 101/)
+  assert.match(tapd.draft.text, /www\.tapd\.cn/)
+  assert.match(tapd.draft.text, /TAPD 需求正文/)
+  assert.match(zentao.draft.text, /禅道任务/)
+  assert.match(zentao.draft.text, /story-view-101\.html/)
+  assert.match(zentao.draft.text, /最新需求正文/)
+  assert.deepEqual(tapd.draft.assets.map(({ name, kind }) => [name, kind]), [
+    ['子需求.pdf', 'file'], ['父需求.xlsx', 'file'], ['shot.png', 'image'],
+  ])
+  assert.equal(zentao.draft.assets.length, 2)
+  assert.equal(zentao.draft.assets.find((asset) => asset.kind === 'file').name, 'details.txt')
+  for (const [record, expected] of [[tapd, [...servedBytes.values()]], [zentao, [Buffer.from('new attachment'), png]]]) {
+    const reopened = await host.value('session-record', { sessionId: record.sessionId })
+    assert.equal(reopened.projectSession, true)
+    assert.equal(reopened.activeDraftId, null)
+    assert.deepEqual(reopened.draft.assets, record.draft.assets)
+    for (const asset of reopened.draft.assets) {
+      assert.ok(record.draft.text.includes(asset.name))
+      const response = await host.request('asset', { session: record.sessionId, i: asset.index })
+      assert.equal(response.status, 200)
+      if (asset.kind === 'image') assert.equal(response.headers.get('content-type'), 'image/png')
+      assert.deepEqual(Buffer.from(await response.arrayBuffer()), expected[asset.index])
+    }
+  }
+  const beforeInvalid = host.created.length
+  const missingStory = await host.call('session', { workspaceId: 'selected', story: { ...tapdStory, id: '404' } })
+  assert.equal(missingStory.ok, false)
+  assert.equal(host.created.length, beforeInvalid)
+  failDownload = true
+  const missingAsset = await host.call('session', { workspaceId: 'selected', story: tapdStory })
+  assert.equal(missingAsset.error.code, 'tapd/attachment-failed')
+  assert.equal(host.created.length, beforeInvalid)
+  failDownload = false
+
+  const dispatched = await host.value('dispatch', {
+    provider: 'tapd', story: tapdStory, workspaceId: 'selected',
+    branchName: 'feature/actual-dispatch', baseBranch: 'main', conversation: 'new',
+  })
+  assert.equal(dispatched.sessionId, 'new-3')
+  assert.equal(dispatched.branch, 'feature/actual-dispatch')
+  assert.equal((await store.findDispatch('tapd', STORY_ID)).sessionId, 'new-3')
+  assert.deepEqual((await store.loadState())['zentao:story-101'], history['zentao:story-101'])
+})
 
 test('old flat settings and records are readable, and concurrent state writes preserve them', async () => {
   await mkdir(store.DATA_DIR, { recursive: true })
@@ -300,7 +600,35 @@ test('explicit continuation uses the selected session and leaves old attachments
   const bytes = await host.request('asset', { session: 'original', i: 0, draftId: result.draft.draftId })
   assert.equal(await bytes.text(), 'new attachment')
   assert.equal(await (await host.request('asset', { session: 'original', i: 0 })).text(), 'old asset')
-  assert.deepEqual(await store.findDispatch('zentao', 'story-101'), original)
+  const activate = (draftId) => host.value('draft-activate', { key: result.draftActivation, sessionId: 'original', draftId })
+  let stored = await host.value('session-record', { sessionId: 'original' })
+  assert.equal(Object.hasOwn(stored, 'activeDraftId'), false)
+  assert.deepEqual(stored.draft, original.draft)
+  assert.equal(stored.pendingDraft.draftId, result.draft.draftId)
+
+  await activate(result.draft.draftId)
+  stored = await host.value('session-record', { sessionId: 'original' })
+  assert.equal(stored.activeDraftId, result.draft.draftId)
+  assert.equal(stored.draft.draftId, result.draft.draftId)
+  assert.equal(stored.pendingDraft, undefined)
+
+  const before = await store.findDispatch('zentao', 'story-101')
+  const current = { sessionId: 'newer', branch: 'feature/newer' }
+  await store.saveState({ 'zentao:story-101': { ...current, previousSessions: [before] } })
+  const next = await host.value('dispatch', {
+    provider: 'zentao', story: ZENTAO_STORY, conversation: 'existing', sessionId: 'original', extraInstructions: '续接第二次',
+  })
+  assert.equal(next.draft.previousText, result.draft.text)
+  await activate(result.draft.draftId)
+  stored = await host.value('session-record', { sessionId: 'original' })
+  assert.equal(stored.pendingDraft.draftId, next.draft.draftId)
+  await activate(next.draft.draftId)
+  const { previousSessions, ...unchanged } = await store.findDispatch('zentao', 'story-101')
+  assert.deepEqual(unchanged, current)
+  assert.equal(previousSessions[0].activeDraftId, next.draft.draftId)
+  assert.ok(previousSessions[0].retiredDrafts[result.draft.draftId] > 0)
+  assert.equal((await host.call('draft-activate', { key: result.draftActivation, sessionId: 'original', draftId: result.draft.draftId })).error.code, 'dispatch/missing-draft')
+  assert.equal(await (await host.request('asset', { session: 'original', i: 0, draftId: result.draft.draftId })).text(), 'new attachment')
   assert.deepEqual(host.created, [])
 })
 
@@ -345,6 +673,7 @@ test('new conversation reuses the original worktree, retries its draft, and keep
   assert.equal(result.worktreePath, original.worktreePath)
   assert.doesNotMatch(result.draft.text, /feature\/original/)
   assert.equal(result.draftPending, false)
+  assert.equal(result.activeDraftId, null)
   assert.equal(result.previousSessions[0].sessionId, 'original')
   assert.equal((await host.value('dispatch', request)).sessionId, result.sessionId)
   assert.deepEqual(host.created, ['new-1'])
@@ -454,6 +783,85 @@ test('story route returns a read-only detail record without creating a dispatch'
   assert.equal(missing.error.code, 'source/bad-request')
 })
 
+test('direct send retries use the original session and host request ID', async (t) => {
+  t.mock.method(globalThis, 'fetch', async (url) => {
+    const target = new URL(url)
+    if (target.hostname === 'api.tapd.cn' && target.pathname === '/attachments') {
+      return Response.json({ status: 1, data: [] })
+    }
+    return trackerFetch(url)
+  })
+  await store.saveSettings({
+    zentao: { baseUrl: 'https://zentao.example.test', account: 'account', containerIds: ['7'] },
+  })
+
+  for (const [provider, acceptedBeforeTimeout] of [['tapd', false], ['zentao', true]]) {
+    await t.test(provider, async (testContext) => {
+      const repo = await tempRepo()
+      testContext.after(() => rm(repo, { recursive: true, force: true }))
+      await store.saveState({})
+      const story = provider === 'tapd'
+        ? { id: STORY_ID, source: 'tapd', projectId: '42', name: 'TAPD task' }
+        : ZENTAO_STORY
+      const calls = []
+      const accepted = new Set()
+      const host = setupHost({
+        secrets: { TAPD_API_TOKEN: 'fake-tapd-token', ZENTAO_PASSWORD: 'fake-zt-password' },
+        workspace: {
+          id: 'w1', path: repo, sessionIds: [],
+          async attachSession(sessionId) { this.sessionIds.push(sessionId) },
+        },
+        fileUploads: {
+          async uploadStream({ name, data }) {
+            for await (const chunk of data) void chunk
+            return { receiptId: 'receipt-' + name }
+          },
+        },
+        async prompt(input) {
+          calls.push(input)
+          const record = await store.findDispatch(provider, story.id)
+          assert.equal(record.status, 'send-pending')
+          assert.equal(record.promptRequestId, input.requestId)
+          if (calls.length === 1) {
+            if (acceptedBeforeTimeout) accepted.add(input.requestId)
+            throw new Error(acceptedBeforeTimeout ? 'simulated timeout after acceptance' : 'simulated rejection')
+          }
+          accepted.add(input.requestId)
+        },
+      })
+
+      const send = { provider, story, deliver: 'send', requestId: 'send-once' }
+      const first = await host.call('dispatch', {
+        ...send, branchName: 'feature/checkpoint', workspaceId: 'w1', baseBranch: 'main',
+      })
+      assert.equal(first.error.code, 'dispatch/prompt-failed')
+      const pending = await store.findDispatch(provider, story.id)
+      assert.equal(pending.sessionId, 'new-1')
+      assert.equal(pending.status, 'send-pending')
+      assert.equal(pending.requestId, 'send-once')
+      if (provider === 'zentao') {
+        const backfill = await host.call('dispatch', { provider, story, deliver: 'send', backfill: true })
+        assert.equal(backfill.error.code, 'dispatch/send-pending')
+        assert.equal(calls.length, 1)
+      }
+
+      const retried = await host.value('dispatch', send)
+      assert.equal(retried.sessionId, 'new-1')
+      assert.equal(retried.status, 'sent')
+      assert.equal(retried.branch, 'feature/checkpoint')
+      assert.equal(calls.length, 2)
+      assert.deepEqual(calls.map(({ sessionId, requestId }) => [sessionId, requestId]), [
+        ['new-1', pending.promptRequestId], ['new-1', pending.promptRequestId],
+      ])
+      assert.equal(accepted.size, 1)
+      assert.deepEqual(host.created, ['new-1'])
+      assert.equal((await store.findDispatch(provider, story.id)).status, 'sent')
+      assert.equal((await host.value('dispatch', send)).alreadyDispatched, true)
+      assert.equal(calls.length, 2)
+    })
+  }
+})
+
 test('story route inlines screenshots embedded in the requirement body', async (t) => {
   const png = new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10])
   t.mock.method(globalThis, 'fetch', async (url, init) => {
@@ -487,4 +895,124 @@ test('story route inlines screenshots embedded in the requirement body', async (
   assert.match(detail.images[0].dataUrl, /^data:image\/png;base64,/)
   assert.equal(detail.images[0].name, 'shot.png')
   assert.deepEqual(detail.images[0].sources, ['https://www.tapd.cn/files/get_image?image_path=shot.png'])
+})
+
+test('session-record resolves the draft behind current and previous sessions', async () => {
+  await store.saveState({})
+  await store.putDispatch('tapd:101', {
+    sessionId: 's-current',
+    status: 'draft',
+    branch: 'issue_101',
+    workspaceId: 'w1',
+    draft: { text: 'current brief', assets: [{ index: 0, name: 'a.png' }] },
+    previousSessions: [{
+      sessionId: 's-previous',
+      status: 'sent',
+      branch: 'issue_100',
+      workspaceId: 'w1',
+      draft: { text: 'previous brief' },
+    }],
+  })
+  const host = setupHost()
+
+  const current = await host.value('session-record', { sessionId: 's-current' })
+  assert.equal(current.sessionId, 's-current')
+  assert.equal(current.status, 'draft')
+  assert.equal(current.branch, 'issue_101')
+  assert.equal(current.draft.text, 'current brief')
+  assert.equal(current.draft.assets.length, 1)
+
+  const previous = await host.value('session-record', { sessionId: 's-previous' })
+  assert.equal(previous.branch, 'issue_100')
+  assert.equal(previous.draft.text, 'previous brief')
+
+  const missing = await host.call('session-record', { sessionId: 's-unknown' })
+  assert.equal(missing.error.code, 'session-record/not-found')
+})
+
+test('startup and hourly draft checks only report candidates and stop when the plugin is disposed', async (t) => {
+  const now = Date.UTC(2026, 11, 10)
+  const hour = 60 * 60_000
+  t.mock.timers.enable({ apis: ['Date', 'setInterval'], now })
+  const files = [{ name: 'fixture.pdf', data: new Uint8Array([1, 2]) }]
+  const original = await store.loadState()
+  const sessionId = 'scheduled-dispatch'
+  const projectId = 'scheduled-project'
+  const markedProjectId = 'scheduled-marked-project'
+  const projectDir = path.join(drafts.DRAFT_DIR, projectId)
+  const markedProjectDir = path.join(drafts.DRAFT_DIR, markedProjectId)
+  const marker = path.join(markedProjectDir, 'finished-at')
+  t.after(async () => {
+    await store.saveState(original)
+    await Promise.all([projectDir, markedProjectDir, path.join(drafts.DRAFT_DIR, sessionId)].map((dir) => rm(dir, { recursive: true, force: true })))
+  })
+  const activeDraftId = '12345678-1234-1234-1234-123456789abc'
+  const retiredId = 'f2345678-1234-1234-1234-123456789abc'
+  const assets = await drafts.saveDraftAssets({ sessionId, draftId: activeDraftId, files })
+  await drafts.saveDraftAssets({ sessionId, draftId: retiredId, files })
+  for (const id of [projectId, markedProjectId]) await drafts.saveDraftAssets({ sessionId: id, files, projectSession: true })
+  await writeFile(marker, String(now - 48 * hour))
+  await store.putDispatch('tapd:scheduled-preview', {
+    sessionId, activeDraftId, draft: { draftId: activeDraftId, assets }, retiredDrafts: { [retiredId]: now - 23 * hour },
+  })
+  const state = await readFile(store.STATE_FILE)
+  const projections = { values: { sessionListMetadata: { blank: false, lastPromptAt: now } } }
+  const host = setupHost({ items: [sessionId, projectId, markedProjectId].map((id) => ({
+    sessionId: id, blank: false, running: false, projections,
+  })) })
+  assert.equal(host.behavior.listCalls, 1)
+  const reason = (preview) => preview.drafts.find((entry) => entry.sessionId === sessionId && entry.draftId === retiredId)?.cleanup
+  const startup = await host.value('storage')
+  assert.deepEqual(startup.draftScan, { checkedAt: now, trigger: 'startup', sessionStatusAvailable: true })
+  assert.equal(reason(startup), 'grace-period')
+  assert.equal(host.behavior.listCalls, 1)
+
+  t.mock.timers.tick(hour - 1)
+  assert.equal(host.behavior.listCalls, 1)
+  t.mock.timers.tick(1)
+  assert.equal(host.behavior.listCalls, 2)
+  const scheduled = await host.value('storage')
+  assert.deepEqual(scheduled.draftScan, { checkedAt: now + hour, trigger: 'scheduled', sessionStatusAvailable: true })
+  assert.equal(reason(scheduled), 'candidate')
+
+  host.behavior.listError = true
+  t.mock.timers.tick(hour)
+  const unknown = await host.value('storage')
+  assert.equal(unknown.draftScan.sessionStatusAvailable, false)
+  assert.equal(reason(unknown), 'session-unknown')
+  host.behavior.listError = false
+  const [manual, concurrent] = await Promise.all([
+    host.value('storage', { refreshDrafts: true }), host.value('storage', { refreshDrafts: true }),
+  ])
+  assert.equal(manual.draftScan.trigger, 'manual')
+  assert.equal(reason(manual), 'candidate')
+  assert.deepEqual(concurrent.draftScan, manual.draftScan)
+  assert.equal(host.behavior.listCalls, 4)
+
+  host.dispose()
+  t.mock.timers.tick(hour)
+  assert.equal(host.behavior.listCalls, 4)
+  assert.deepEqual(await readFile(store.STATE_FILE), state)
+  assert.equal((await drafts.readDraftAsset({ sessionId, index: 0, draftId: retiredId })).bytes, 2)
+  assert.equal((await drafts.readDraftAsset({ sessionId, index: 0, draftId: activeDraftId })).bytes, 2)
+  assert.equal((await drafts.readDraftAsset({ sessionId: markedProjectId, index: 0 })).bytes, 2)
+  assert.equal(await readFile(marker, 'utf8'), String(now - 48 * hour))
+  assert.deepEqual((await readdir(projectDir)).sort(), ['0.bin', 'manifest.json'])
+})
+
+test('draft checks retry once after startup if session status is unavailable', async (t) => {
+  const now = Date.UTC(2026, 11, 10)
+  t.mock.timers.enable({ apis: ['Date', 'setInterval', 'setTimeout'], now })
+  const host = setupHost({ listError: true })
+  const startup = await host.value('storage')
+  assert.deepEqual(startup.draftScan, { checkedAt: now, trigger: 'startup', sessionStatusAvailable: false })
+  host.behavior.listError = false
+  t.mock.timers.tick(9_999)
+  assert.equal(host.behavior.listCalls, 1)
+  t.mock.timers.tick(1)
+  assert.equal(host.behavior.listCalls, 2)
+  const retried = await host.value('storage')
+  assert.deepEqual(retried.draftScan, { checkedAt: now + 10_000, trigger: 'startup', sessionStatusAvailable: true })
+  t.mock.timers.tick(30_000)
+  assert.equal(host.behavior.listCalls, 2)
 })

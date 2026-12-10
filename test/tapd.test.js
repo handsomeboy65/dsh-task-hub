@@ -21,6 +21,39 @@ function jsonResponse(body, status = 200) {
   })
 }
 
+test('TAPD metadata is cached separately for each API base and credential', async () => {
+  let metadataRequests = 0
+  const fetchImpl = async (url, init) => {
+    const { hostname, pathname } = new URL(url)
+    const label = `${hostname} ${init.headers.authorization.slice('Bearer '.length)}`
+    let data = []
+    if (pathname === '/stories/custom_fields_settings') {
+      metadataRequests += 1
+      data = [{ CustomFieldConfig: {
+        custom_field: 'custom_field_100', name: '应用', type: 'select', enabled: '1', options: JSON.stringify({ 1: label }),
+      } }]
+    } else if (pathname === '/stories/get_fields_info') {
+      metadataRequests += 1
+      data = { status: { options: { custom: label } } }
+    } else if (pathname === '/stories') {
+      data = [{ Story: { id: '1', name: '任务', status: 'custom', custom_field_100: '1' } }]
+    }
+    return jsonResponse({ status: 1, data })
+  }
+  for (const [host, token] of [
+    ['one.example.test', 'fixture-a'], ['one.example.test', 'fixture-b'], ['two.example.test', 'fixture-b'],
+    ['one.example.test', 'fixture-b'],
+  ]) {
+    const label = `${host} ${token}`
+    const result = await fetchMyStories({
+      projects: ['777777'], baseUrl: `https://${host}/`, credentials: { token }, includeStatusOptions: true, fetchImpl,
+    })
+    assert.equal(result.stories[0].app, label)
+    assert.deepEqual(result.projects[0].statuses, [label])
+  }
+  assert.equal(metadataRequests, 6)
+})
+
 /** A fetch that answers from a path -> body map and records every request. */
 function scriptedFetch(routes) {
   const calls = []

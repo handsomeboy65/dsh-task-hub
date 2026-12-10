@@ -200,7 +200,7 @@ test('default dispatch checks out in place, keeps untracked files, and attaches 
   assert.equal(record.images[0].bytes, 4)
 })
 
-test('a draft dispatch fills the composer instead of sending', async () => {
+test('a draft dispatch fills the composer even when the description has invalid HTML entities', async () => {
   const repo = await tempRepo()
   const registry = makeRegistry()
   const sessions = makeSessions()
@@ -209,7 +209,7 @@ test('a draft dispatch fills the composer instead of sending', async () => {
 
   const record = await dispatchStory(
     {
-      story: STORY,
+      story: { ...STORY, description: '<p>导出附件 &#1114112; &#x110000; &#xD800; &#x4E2D;</p>' },
       settings: { baseBranch: 'main', useWorktree: true },
       services: { workspaceRegistry: registry, sessionController: sessions, fileUploads: uploads },
       loadAttachments: async () => ({
@@ -233,6 +233,7 @@ test('a draft dispatch fills the composer instead of sending', async () => {
   assert.equal(uploads.uploads.length, 0)
   assert.equal(record.status, 'draft')
   assert.match(record.draft.text, /TAPD需求 #1004297/)
+  assert.match(record.draft.text, /导出附件 &#1114112; &#x110000; &#xD800; 中/)
   assert.deepEqual(record.draft.files, ['原型.html'])
   assert.deepEqual(record.draft.images, ['shot.png'])
   const image = record.draft.assets.find((asset) => asset.kind === 'image')
@@ -288,6 +289,119 @@ test('a missing branch name is rejected before touching git', async () => {
     (error) => error.code === 'dispatch/missing-branch',
   )
   assert.equal(await gitExec(repo, ['branch', '--show-current']), 'main\n')
+})
+
+test('a lost prompt acknowledgement can retry the same session and prompt request', async () => {
+  const repo = await tempRepo()
+  const registry = makeRegistry()
+  const checkpoints = []
+  const sessions = makeSessions({ sessionId: 'session-9' })
+  const accepted = new Set()
+  sessions.prompt = async (request) => {
+    sessions.calls.prompt.push(request)
+    if (accepted.has(request.requestId)) return { accepted: true }
+    accepted.add(request.requestId)
+    throw new Error('lost acknowledgement')
+  }
+
+  await assert.rejects(
+    () =>
+      dispatchStory(
+        {
+          story: STORY,
+          settings: { baseBranch: 'main', useWorktree: true },
+          services: { workspaceRegistry: registry, sessionController: sessions, fileUploads: makeUploads() },
+          saveCheckpoint: async (record) => checkpoints.push(record),
+          options: { branchName: 'issue_1004297', workspacePath: repo, useWorktree: true, baseBranch: 'main' },
+        },
+        git,
+      ),
+    (error) => error.code === 'dispatch/prompt-failed' && error.details.sessionId === 'session-9',
+  )
+
+  assert.equal(checkpoints.length, 1)
+  assert.equal(checkpoints[0].sessionId, 'session-9')
+  assert.equal(checkpoints[0].status, 'send-pending')
+  assert.equal('requestId' in checkpoints[0], false)
+  assert.equal(checkpoints[0].promptRequestId, sessions.calls.prompt[0].requestId)
+
+  const sent = await dispatchStory({
+    story: { ...STORY, description: '来源里的文案已变更' },
+    services: { workspaceRegistry: registry, sessionController: sessions },
+    resumeSend: checkpoints[0],
+    saveCheckpoint: async (record) => checkpoints.push(record),
+  }, () => assert.fail('retry must not touch Git'))
+
+  assert.equal(sent.status, 'sent')
+  assert.equal(sent.sessionId, 'session-9')
+  assert.equal(sent.promptRequestId, checkpoints[0].promptRequestId)
+  assert.equal('sendText' in sent, false)
+  assert.equal(sessions.calls.create.length, 1)
+  assert.equal(sessions.calls.prompt.length, 2)
+  assert.deepEqual(sessions.calls.prompt[1], sessions.calls.prompt[0])
+  assert.equal(accepted.size, 1)
+  assert.equal(checkpoints.length, 1)
+})
+
+test('an attachment upload failure keeps the checkpointed session and never prompts', async () => {
+  const repo = await tempRepo()
+  const checkpoints = []
+  const sessions = makeSessions()
+  const uploads = makeUploads({ uploadFails: true })
+
+  await assert.rejects(
+    () =>
+      dispatchStory(
+        {
+          story: STORY,
+          settings: { baseBranch: 'main', useWorktree: true },
+          services: { workspaceRegistry: makeRegistry(), sessionController: sessions, fileUploads: uploads },
+          saveCheckpoint: async (record) => checkpoints.push(record),
+          loadAttachments: async () => [{ name: '原型.html', data: new Uint8Array([1]) }],
+          options: { branchName: 'issue_1004297', workspacePath: repo, useWorktree: true, baseBranch: 'main' },
+        },
+        git,
+      ),
+    (error) => error.code === 'dispatch/attachment-failed' && error.details.sessionId === 'session-1',
+  )
+
+  assert.equal(checkpoints.length, 1)
+  assert.equal(checkpoints[0].sessionId, 'session-1')
+  assert.equal(checkpoints[0].status, 'send-pending')
+  assert.equal(sessions.calls.prompt.length, 0)
+})
+
+test('a host create error that reports an existing session keeps that identity', async (t) => {
+  const repo = await tempRepo()
+  const draftRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'task-hub-partial-create-'))
+  t.after(() => Promise.all([repo, draftRoot].map((target) => fs.rm(target, { recursive: true, force: true }))))
+  const registry = makeRegistry()
+  const sessions = makeSessions()
+  const checkpoints = []
+  sessions.create = async (request) => {
+    sessions.calls.create.push(request)
+    throw Object.assign(new Error('workspace attach failed'), {
+      code: 'session/workspace-attach-failed',
+      details: { workspaceId: request.workspaceId, sessionId: 'partial-session' },
+    })
+  }
+
+  const record = await dispatchStory({
+    story: STORY,
+    services: { workspaceRegistry: registry, sessionController: sessions },
+    saveCheckpoint: async (pending) => {
+      assert.deepEqual(registry.get(pending.workspaceId).sessionIds, [])
+      checkpoints.push(pending)
+    },
+    options: { workspacePath: repo, branchName: 'feature/partial-create', deliver: 'draft', draftRoot },
+  })
+
+  assert.equal(sessions.calls.create.length, 1)
+  assert.equal(checkpoints[0].sessionId, 'partial-session')
+  assert.equal(checkpoints[0].draftPending, true)
+  assert.equal(record.sessionId, 'partial-session')
+  assert.equal(record.draftPending, false)
+  assert.deepEqual(registry.get(record.workspaceId).sessionIds, ['partial-session'])
 })
 
 test('an attachment upload failure is loud and carries the session id', async () => {

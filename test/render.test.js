@@ -64,15 +64,19 @@ test('client registers a main panel and a sidebar icon that both render', async 
 
   const main = registered.find((entry) => entry.spec.name === 'main')
   const icon = registered.find((entry) => entry.spec.name === 'sidebar.panellist')
+  const composer = registered.find((entry) => entry.spec.name === 'conversation.input.dock')
   assert.ok(main, 'main panel not registered')
   assert.equal(main.spec.key, 'task-hub')
   assert.ok(icon, 'sidebar icon not registered')
   assert.equal(icon.spec.order, 25)
+  assert.ok(composer, 'composer draft restorer not registered')
+  assert.equal(composer.spec.id, 'task-hub-draft-restore')
 
   const markup = render(main.component({ t: (key) => key, openSession: () => {} }))
   assert.match(markup, /title/)
   assert.match(markup, /subtitle/)
   assert.match(markup, /settings/)
+  assert.doesNotMatch(markup, /newSession/)
   const sources = expand(main.component({ t: (key) => key, openSession: () => {} }))
     .find((node) => node.props?.className === 'tt-tabs tt-sources')
   assert.deepEqual(sources.props.children.map((node) => node.props.children), ['providerTapd', 'providerZentao', 'providerAll'])
@@ -311,6 +315,8 @@ test('opening a draft restores its screenshots instead of dropping them', async 
     },
   }
   const drafted = []
+  const uploadModes = []
+  const released = []
   const binding = { session: { getSnapshot: () => ({ blank: true }) } }
   services.workspaces = { list: { getSnapshot: () => ({ archivedSessionIds: [] }) } }
   services.uiWorkspace = { openSession: () => {} }
@@ -329,10 +335,12 @@ test('opening a draft restores its screenshots instead of dropping them', async 
         return 'preserved'
       },
     },
-    createDrafts: (_sessionId, files) => {
+    createDrafts: (_sessionId, files, uploadImages) => {
+      uploadModes.push(uploadImages)
       drafted.push(files.map((file) => file.name))
       return files.map((file, index) => ({ id: `draft-${index}` }))
     },
+    releaseDraftAttachments: (drafts) => released.push(drafts.map(({ id }) => id)),
   }
 
   const originalFetch = globalThis.fetch
@@ -348,6 +356,7 @@ test('opening a draft restores its screenshots instead of dropping them', async 
     assert.deepEqual(restored.missing, [])
     assert.deepEqual(composer.attachmentIds, ['draft-0', 'draft-1'])
     assert.deepEqual(drafted, [['tapd_0.png', 'tapd_1.png']])
+    assert.deepEqual(uploadModes, [true])
 
     // A composer that refuses attachments must report them instead of
     // returning a success that leaves an empty composer behind.
@@ -358,6 +367,7 @@ test('opening a draft restores its screenshots instead of dropping them', async 
     assert.equal(refused.attachments, 0)
     assert.deepEqual(refused.missing, ['tapd_0.png', 'tapd_1.png'])
     assert.equal(refused.reason, 'composer')
+    assert.deepEqual(released, [['draft-0', 'draft-1']])
 
     // Text the operator typed themselves wins over the stored draft.
     accept = true
@@ -423,6 +433,55 @@ test('opening a draft restores its screenshots instead of dropping them', async 
     assert.equal(kept.preserved, undefined)
     assert.equal(composer.draft, '旧模板正文')
     assert.deepEqual(composer.attachmentIds, ['draft-0', 'draft-1'])
+
+    const projectDraft = {
+      sessionId: 'project-session',
+      projectSession: true,
+      draft: { text: '项目需求正文', assets: [assets[0], { index: 1, name: 'requirement.pdf' }] },
+    }
+    composer.draft = ''
+    composer.attachmentIds = []
+    drafted.length = 0
+    let allowDocument = false
+    globalThis.fetch = async (_url, request) => {
+      const { i } = JSON.parse(request.body)
+      if (i === 1 && !allowDocument) return new Response(null, { status: 503 })
+      return new Response(new Uint8Array([i + 1]), { headers: { 'content-type': i === 1 ? 'application/pdf' : 'image/png' } })
+    }
+    assert.deepEqual(await api.prepareDraft(projectDraft), {
+      ok: false, reason: 'assets', missing: ['requirement.pdf'],
+    })
+    assert.deepEqual(drafted, [])
+    assert.equal(composer.draft, '')
+    allowDocument = true
+    assert.equal((await api.prepareDraft(projectDraft)).attachments, 2)
+    assert.equal(composer.draft, '项目需求正文')
+    assert.deepEqual(drafted, [['tapd_0.png', 'requirement.pdf']])
+    assert.deepEqual(composer.attachmentIds, ['draft-0', 'draft-1'])
+
+    const activations = []
+    const draftId = 'a2345678-1234-1234-1234-123456789abc'
+    const revision = {
+      sessionId: 'session-new', continuation: true, draftActivation: 'tapd:101',
+      draft: { draftId, previousText: '旧草稿', text: '新的续接草稿', assets },
+    }
+    globalThis.fetch = async (url, request) => {
+      if (!url.endsWith('/draft-activate')) return new Response(new Uint8Array([1, 2, 3]))
+      activations.push(JSON.parse(request.body))
+      return Response.json({ ok: true, value: { activeDraftId: draftId } })
+    }
+    composer.draft = '用户自己的内容'
+    composer.attachmentIds = []
+    assert.equal((await api.prepareDraft(revision)).preserved, true)
+    assert.deepEqual(activations, [])
+    refuseReplace = false
+    composer.draft = '旧草稿'
+    composer.attachmentIds = ['existing-1']
+    assert.equal((await api.prepareDraft(revision)).attachments, 0)
+    assert.deepEqual(activations, [])
+    composer.attachmentIds = []
+    assert.equal((await api.prepareDraft(revision)).attachments, 2)
+    assert.deepEqual(activations, [{ key: 'tapd:101', sessionId: 'session-new', draftId }])
   } finally {
     globalThis.fetch = originalFetch
   }
@@ -470,6 +529,15 @@ test('first dispatch defaults to Smart Checkout even with old settings and prese
   }
   const button = (label) => nodes().find((node) => node.type === 'button' && node.props.children === label)
   assert.ok(nodes().some((node) => node.props?.className === 'tt-board'))
+  const settings = nodes().find((node) => node.type === 'button' && node.props.children?.[1] === 'settings')
+  assert.equal(button('storagePreview'), undefined)
+  settings.props.onClick()
+  button('storagePreview').props.onClick()
+  assert.equal(nodes().find((node) => node.props?.role === 'dialog').props['aria-label'], 'storagePreview')
+  button('close').props.onClick()
+  assert.ok(button('storagePreview'))
+  button('cancel').props.onClick()
+  assert.ok(nodes().some((node) => node.type === 'button' && node.props.children?.[1] === 'newSession'))
   assert.equal(button('listView'), undefined)
   assert.equal(button('boardView'), undefined)
   const releaseColumn = () => nodes().find((node) => node.type === 'h2' && node.props.children[0] === '已发布')
@@ -509,6 +577,113 @@ test('first dispatch defaults to Smart Checkout even with old settings and prese
   assert.deepEqual(request.body.story, story)
   assert.equal(request.body.useWorktree, false)
   assert.equal(request.body.smartCheckout, true)
+})
+
+test('a task session only selects a project and restores the same draft after a navigation failure and remount', async (t) => {
+  const states = []
+  const refs = []
+  let stateCursor = 0
+  let refCursor = 0
+  const React = fakeReact()
+  React.useState = (initial) => {
+    const index = stateCursor++
+    if (!(index in states)) states[index] = typeof initial === 'function' ? initial() : initial
+    return [states[index], (value) => { states[index] = value }]
+  }
+  React.useRef = (initial) => (refs[refCursor++] ??= { current: initial })
+  const { NewSessionModal } = globalThis.__taskHubBundle.factory(() => React).__test
+  const task = {
+    id: 'story-3', source: 'zentao', projectId: '12', remoteId: '3', kind: 'story', requirementType: 'epic',
+    name: '原需求', description: '验收正文',
+  }
+  const record = { sessionId: 'session-new', workspaceId: 'w2', path: '/repo/two', draft: { text: '禅道需求 #3：原需求\n\n验收正文' } }
+  const requests = []
+  const prepared = []
+  const opened = []
+  const manuallyOpened = []
+  let attachFailed = false
+  t.mock.method(globalThis, 'fetch', async (url, init) => {
+    requests.push({ url, body: JSON.parse(init.body) })
+    if (attachFailed) {
+      return Response.json({ ok: false, error: {
+        code: 'session/workspace-attach-failed', message: '项目绑定失败', details: { sessionId: 'partial-session' },
+      } }, { status: 500 })
+    }
+    return Response.json({ ok: true, value: record })
+  })
+  const props = {
+    t: (key) => key,
+    story: { ...task, dispatch: { sessionId: 'old', branch: 'existing-branch' }, attachments: ['do-not-upload'] },
+    boot: {
+      services: { workspaceRegistry: true, sessionController: true },
+      settings: { defaultWorkspacePath: '/repo/one' },
+      workspaces: [{ id: 'w1', title: 'One', path: '/repo/one' }, { id: 'w2', title: 'Two', path: '/repo/two' }],
+    },
+    prepareDraft: async (value) => {
+      prepared.push(value)
+      return prepared.length === 1 ? { ok: false, reason: 'binding' } : { ok: true, preserved: true }
+    },
+    openSession: async (id) => {
+      manuallyOpened.push(id)
+      return { ok: true }
+    },
+    onPrepared: (result) => opened.push(result),
+    onClose() {},
+  }
+  const nodes = () => {
+    stateCursor = refCursor = 0
+    return expand(NewSessionModal(props))
+  }
+  const button = (label) => nodes().find((node) => node.type === 'button' && node.props.children === label)
+  const project = nodes().filter((node) => node.type === 'select')
+  assert.equal(project.length, 1)
+  assert.equal(project[0].props.value, 'w1')
+  assert.ok(!nodes().some((node) => node.type === 'input' || node.type === 'textarea'))
+  project[0].props.onChange({ target: { value: 'w2' } })
+
+  const create = button('newSessionCreate').props.onClick
+  create()
+  create()
+  await new Promise(setImmediate)
+  assert.deepEqual(requests, [{ url: '/api/task-hub/session', body: { workspaceId: 'w2', story: task } }])
+  assert.deepEqual(prepared, [record])
+  assert.ok(nodes().some((node) => node.props?.role === 'alert' && node.props.children === 'newSessionDraftFailed'))
+
+  button('close').props.onClick()
+  states.length = refs.length = 0
+  assert.equal(nodes().find((node) => node.type === 'select').props.value, 'w2')
+  button('newSessionRetryOpen').props.onClick()
+  await new Promise(setImmediate)
+  assert.equal(requests.length, 1)
+  assert.deepEqual(prepared, [record, record])
+  assert.deepEqual(opened, [{ ok: true, preserved: true }])
+
+  states.length = refs.length = 0
+  assert.ok(button('newSessionCreate'))
+
+  attachFailed = true
+  button('newSessionCreate').props.onClick()
+  await new Promise(setImmediate)
+  states.length = refs.length = 0
+  assert.ok(nodes().some((node) => node.props?.role === 'alert' && node.props.children === '项目绑定失败'))
+  assert.equal(button('newSessionCreate'), undefined)
+  button('newSessionOpenCreated').props.onClick()
+  await new Promise(setImmediate)
+  assert.deepEqual(manuallyOpened, ['partial-session'])
+  assert.equal(requests.length, 2)
+  assert.equal(prepared.length, 2)
+
+  button('close').props.onClick()
+  states.length = refs.length = 0
+  assert.equal(nodes().find((node) => node.type === 'select').props.disabled, true)
+  button('newSessionChooseAnother').props.onClick()
+  assert.equal(nodes().find((node) => node.type === 'select').props.disabled, false)
+  nodes().find((node) => node.type === 'select').props.onChange({ target: { value: 'w2' } })
+  attachFailed = false
+  assert.equal(button('newSessionCreate').props.disabled, false)
+  button('newSessionCreate').props.onClick()
+  await new Promise(setImmediate)
+  assert.equal(requests[2].body.workspaceId, 'w2')
 })
 
 test('the ZenTao picker supports multiple checkboxes and keeps scope IDs separate', async () => {
@@ -848,6 +1023,7 @@ test('requirement detail highlights source fields and shares the card session ac
     story, t: (key) => key,
     onOpen: (...args) => calls.push(args),
     onDispatch: (entry) => calls.push(entry),
+    onNewSession: (entry) => calls.push(['newSession', entry]),
     onSync: () => calls.push('sync'),
   }
   const button = (nodes, key) => nodes.find((node) => node.type === 'button' &&
@@ -859,12 +1035,199 @@ test('requirement detail highlights source fields and shares the card session ac
   }
   button(nodes, 'openSession').props.onClick()
   button(nodes, 'dispatch').props.onClick()
+  button(nodes, 'newSession').props.onClick()
   button(nodes, 'syncRequirement').props.onClick()
-  assert.deepEqual(calls, [['existing-session', story.dispatch], story, 'sync'])
+  assert.deepEqual(calls, [['existing-session', story.dispatch], story, ['newSession', story], 'sync'])
   const missing = expand(StoryDetailModal({
     ...props, loading: true, story: { ...story, dispatch: { ...story.dispatch, sessionMissing: true } },
   }))
   assert.equal(button(missing, 'openSession'), undefined)
   assert.ok(button(missing, 'redispatch'))
   assert.equal(button(missing, 'syncRequirement').props.disabled, true)
+})
+
+test('composer dock retries transient failures and discards stale retries on session changes', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const React = fakeReact()
+  const refs = []
+  let refIndex = 0
+  let deps
+  let dispose
+  React.useRef = (initial) => (refs[refIndex++] ??= { current: initial })
+  React.useEffect = (setup, next) => {
+    if (!deps || next.some((value, index) => value !== deps[index])) {
+      dispose?.()
+      deps = next
+      dispose = setup()
+    }
+  }
+  const client = globalThis.__taskHubBundle.factory(() => React)
+  let dock
+  client.apply({
+    effect: (fn) => fn(), on: () => {}, get: () => undefined,
+    locale: { register: () => {}, bind: () => (key) => key },
+    slots: {
+      inject: (_slot, register) => register(),
+      register(spec, component) {
+        if (spec.name === 'conversation.input.dock') dock = component
+        return () => {}
+      },
+    },
+  })
+
+  const calls = []
+  const guards = {}
+  const restore = async (id, actions) => {
+    calls.push(id)
+    guards[id] = actions.canRestore
+    if (id === 'b' || id === 'busy' || (id === 'a' && calls.length === 1)) return { ok: false, retryable: true }
+    return { ok: true }
+  }
+  const renderDock = (id, attachmentIds = []) => {
+    refIndex = 0
+    dock({
+      sessionId: id, restore, inputActions: {},
+      useInput: (select) => select({ draft: '需求草稿', attachmentIds }),
+    })
+  }
+  const flush = () => new Promise(setImmediate)
+  renderDock('a')
+  await flush()
+  assert.deepEqual(calls, ['a'])
+  t.mock.timers.tick(200)
+  await flush()
+  assert.deepEqual(calls, ['a', 'a'])
+
+  renderDock('a', ['attached'])
+  renderDock('a')
+  await flush()
+  assert.deepEqual(calls, ['a', 'a'], 'removing a chip must not automatically add it back')
+
+  renderDock('b')
+  await flush()
+  renderDock('c')
+  await flush()
+  assert.equal(guards.b(), false)
+  t.mock.timers.tick(5000)
+  await flush()
+  assert.deepEqual(calls, ['a', 'a', 'b', 'c'])
+  renderDock('busy')
+  await flush()
+  for (const delay of [200, 500, 1000, 2000, 5000]) {
+    t.mock.timers.tick(delay)
+    await flush()
+  }
+  assert.equal(calls.filter((id) => id === 'busy').length, 5)
+  dispose?.()
+})
+
+test('composer restorer rebuilds draft files from the host descriptors', async () => {
+  const bundle = globalThis.__taskHubBundle
+  assert.ok(bundle, 'client bundle was not captured')
+  const React = fakeReact()
+  const client = bundle.factory((name) => {
+    if (name === 'react') return React
+    throw new Error(`unexpected module: ${name}`)
+  })
+
+  const created = []
+  let sessionReady = true
+  let draftPending = false
+  const sessions = { binding: (sessionId) => sessionReady && ({ session: { getSnapshot: () => ({ blank: !sessionId.endsWith('-sent') }) } }) }
+  const conversation = {
+    createDrafts(sessionId, files, uploadImages) {
+      created.push({ sessionId, files, uploadImages })
+      return [{ id: 'draft-file-1' }]
+    },
+    releaseDraftAttachments() {},
+  }
+  const registered = []
+  const ctx = {
+    effect: (fn) => { fn() },
+    on: () => {},
+    get: (name) => ({ conversation, sessions })[name],
+    locale: { register: () => {}, bind: () => (key) => key },
+    slots: {
+      inject: (_slot, register) => register(),
+      register: (spec, component) => {
+        registered.push({ spec, component })
+        return () => {}
+      },
+    },
+  }
+  client.apply(ctx)
+  const entry = registered.find((item) => item.spec.name === 'conversation.input.dock')
+  const restore = entry.spec.inject().restore
+
+  const originalFetch = globalThis.fetch
+  globalThis.fetch = async (url, request) => {
+    const target = String(url)
+    if (target.endsWith('/session-record')) {
+      const { sessionId } = JSON.parse(request.body)
+      return Response.json({
+        ok: true,
+        value: {
+          sessionId,
+          projectSession: sessionId.startsWith('project'),
+          draftPending,
+          draft: {
+            text: '需求说明',
+            draftId: 'draft-id',
+            assets: [{ index: 0, name: 'shot.png', mediaType: 'image/png' }],
+          },
+        },
+      })
+    }
+    if (target.endsWith('/asset')) {
+      return new Response(new Uint8Array([137, 80, 78, 71]), { headers: { 'content-type': 'image/png' } })
+    }
+    throw new Error(`unexpected fetch ${target}`)
+  }
+  try {
+    const attached = []
+    const composer = {
+      canRestore: () => attached.length === 0,
+      addAttachments(ids) {
+        attached.push(...ids)
+        return true
+      },
+    }
+    draftPending = true
+    assert.deepEqual(await restore('session-restore-test', composer), { ok: false, retryable: true })
+    draftPending = false
+    sessionReady = false
+    assert.deepEqual(await restore('session-restore-test', composer), { ok: false, retryable: true })
+    sessionReady = true
+    assert.deepEqual(await restore('session-restore-test', composer), { ok: true })
+    assert.deepEqual(attached, ['draft-file-1'])
+    assert.equal(created.length, 1)
+    assert.equal(created[0].sessionId, 'session-restore-test')
+    assert.equal(created[0].files[0].name, 'shot.png')
+    assert.equal(created[0].files[0].type, 'image/png')
+    assert.equal(created[0].uploadImages, true)
+
+    assert.deepEqual(await restore('session-restore-test', composer), { ok: false, retryable: false })
+    attached.length = 0
+    assert.deepEqual(await restore('session-restore-test', composer), { ok: true }, 'an eligible reopened composer can restore again')
+    assert.deepEqual(await restore('project-sent', {
+      canRestore: () => true,
+      addAttachments: () => assert.fail('a sent session must not restore the original files'),
+    }), { ok: false, retryable: false })
+    assert.deepEqual(await restore('dispatch-sent', {
+      canRestore: () => true,
+      addAttachments: () => assert.fail('a sent dispatch session must not restore the original files'),
+    }), { ok: false, retryable: false })
+    attached.length = 0
+    assert.deepEqual(await restore('dispatch-draft', {
+      canRestore: () => attached.length === 0,
+      addAttachments(ids) {
+        attached.push(...ids)
+        return true
+      },
+    }), { ok: true })
+    assert.deepEqual(attached, ['draft-file-1'])
+    assert.equal(created.length, 3)
+  } finally {
+    globalThis.fetch = originalFetch
+  }
 })

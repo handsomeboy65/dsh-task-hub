@@ -2,7 +2,7 @@
 
 [简体中文](README.md) · **English**
 
-A task hub for DSH: reads the requirements and tasks assigned to you from **TAPD / ZenTao**, then lets you pick a workspace, type a branch name, and dispatch the selected task to an agent.
+A task hub for DSH: reads the requirements and tasks assigned to you from **TAPD / ZenTao**. You can dispatch a task on a named branch or prepare a requirement draft in a new session under the selected project.
 
 Click a requirement title to open a read-only detail sheet from the right: description, attachments and comments on the left, basic fields (status, iteration, app, module, owner, developers, dates, effort, CC, parent) on the right. It never writes back to TAPD or ZenTao; the footer links to the source or dispatches directly. Use the TAPD, ZenTao, and **All sources** tabs. Active ZenTao requirements are grouped by development stage. The **All** filter shows empty columns for TAPD project statuses and for the ZenTao stages or statuses of the selected scope. Use **Search** in the top right to find tasks by ID, parent ID, or title. The panel refreshes tracker data every 90 seconds while visible.
 
@@ -21,6 +21,14 @@ dsh plugin --profile web add github:handsomeboy65/dsh-task-hub
 Restart `dsh web` afterwards — "Task Hub" appears in the sidebar. On desktop, install it from **Settings → Plugins** inside the app.
 
 Requires DSH 0.2.1 or newer. Once the package is on npm, `dsh plugin --profile web add dsh-task-hub` does the same thing.
+
+## New session (no branch)
+
+Choose **New session** from a task card or the requirement detail, then select a project (a DSH workspace). Task Hub puts the requirement text, related attachments, and inline screenshots into a new session draft for you to review and send. TAPD also includes accessible parent and root requirement attachments. Reopening an unsent draft can restore its attachments. Use **Dispatch agent** to prepare a branch or worktree.
+
+Task Hub never deletes draft attachments on its own. The storage preview is a read-only inventory that marks versions eligible for cleanup; there is no scheduled cleanup yet, so reclaim the space under `~/.dsh/task-hub/drafts` manually if needed.
+
+If there are no projects yet, add a workspace from the DSH sidebar first.
 
 ## The branch name is typed by hand
 
@@ -78,13 +86,14 @@ Credentials are written to DSH `credentials` (they can also come from the enviro
    **Nothing is sent automatically**: once the session opens, the brief and its attachments sit in the composer, and you send when you are ready.
 5. The panel refreshes the branch and session status once a minute. Temporary lookup failures show **Status unavailable**, and an incomplete draft can be retried in its original session.
 
-**Open** returns to the latest linked conversation and restores an unsent draft. After creating a new conversation, the previous conversation remains available under **Continue conversation**.
+**Open** returns to the latest linked conversation and restores an unsent draft. When a session is reopened with draft text but no attachment chips, the plugin reattaches that requirement’s files and screenshots to the composer; it never sends them automatically. After creating a new conversation, the previous conversation remains available under **Continue conversation**.
 
 ## Data and failure modes
 
 - Settings: `~/.dsh/task-hub/settings.json`; dispatch records: `~/.dsh/task-hub/state.json`.
 - Records are keyed by `source:id` (e.g. `zentao:task-31`), so items from different systems that share an ID never overwrite each other. Older TAPD records keep working under their original IDs.
 - In-place dispatch uses Smart Checkout by default. A clean workspace is required when Smart Checkout is disabled.
+- Dispatch saves the session record before preparing a draft or sending a prompt. Retry draft preparation from the task card. Legacy direct-send retries reuse the original session and prompt request ID.
 - An existing worktree of the same name sitting on another branch is reported as a conflict — it is never force-changed.
 - All sources can show results from one tracker when the other tracker fails. The panel also reports individual TAPD project failures.
 
