@@ -1,6 +1,6 @@
 {
   "name": "dsh-task-hub",
-  "version": "0.8.0",
+  "version": "0.8.1",
   "type": "module",
   "description": "Task hub: list TAPD requirements and ZenTao tasks assigned to you, dispatch on a named branch, or draft a requirement in a new project session.",
   "license": "MIT",
