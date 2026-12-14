@@ -4,7 +4,7 @@
 
 A task hub for DSH: reads the requirements and tasks assigned to you from **TAPD / ZenTao**. You can dispatch a task on a named branch or prepare a requirement draft in a new session under the selected project.
 
-Click a requirement title to open a read-only detail sheet from the right: description, attachments and comments on the left, basic fields (status, iteration, app, module, owner, developers, dates, effort, CC, parent) on the right. It never writes back to TAPD or ZenTao; the footer links to the source or dispatches directly. Use the TAPD, ZenTao, and **All sources** tabs. Active ZenTao requirements are grouped by development stage. The **All** filter shows empty columns for TAPD project statuses and for the ZenTao stages or statuses of the selected scope. Use **Search** in the top right to find tasks by ID, parent ID, or title. The panel refreshes tracker data every 90 seconds while visible.
+Click anywhere on a board card to open a read-only detail sheet on the right. It shows the description, attachments and comments on the left, basic fields (status, iteration, app, module, owner, developers, dates, effort, CC, parent) on the right. Viewing details leaves TAPD and ZenTao unchanged. Use the top-right controls to sync the requirement, open the source, dispatch an agent, or start a new session. Use the TAPD, ZenTao, and **All sources** tabs. Active ZenTao requirements are grouped by development stage. The **All** filter shows empty columns for TAPD project statuses and for the ZenTao stages or statuses of the selected scope. Use **Search** in the top right to find tasks by ID, parent ID, or title. The panel refreshes tracker data every 90 seconds while visible.
 
 ## 33-second demo
 
@@ -24,7 +24,7 @@ Requires DSH 0.2.1 or newer. Once the package is on npm, `dsh plugin --profile w
 
 ## New session (no branch)
 
-Choose **New session** from a task card or the requirement detail, then select a project (a DSH workspace). Task Hub puts the requirement text, related attachments, and inline screenshots into a new session draft for you to review and send. TAPD also includes accessible parent and root requirement attachments. Reopening an unsent draft can restore its attachments. Use **Dispatch agent** to prepare a branch or worktree.
+Choose **New session** in the top right of the detail sheet, then select a project (a DSH workspace). Task Hub puts the requirement text, related attachments, and inline screenshots into a new session draft for you to review and send. TAPD also includes accessible parent and root requirement attachments. Reopening an unsent draft can restore its attachments. Use **Dispatch agent** to prepare a branch or worktree.
 
 Task Hub never deletes draft attachments on its own. The storage preview is a read-only inventory that marks versions eligible for cleanup; there is no scheduled cleanup yet, so reclaim the space under `~/.dsh/task-hub/drafts` manually if needed.
 
@@ -73,7 +73,7 @@ Credentials are written to DSH `credentials` (they can also come from the enviro
 ## Dispatch flow
 
 1. The panel lists items whose assignee is you, newest first, filterable by Open / Done / All. For TAPD stories the **App** custom field (e.g. `德速TMS2.0客户端`) gets its own column ahead of the ID; multiple apps stack as separate tags, and the column is dropped entirely when the source has no app field.
-2. Click **Dispatch agent** on an item.
+2. Click a task card, then choose **Dispatch agent** in the top right of the detail sheet.
 3. For tasks with a linked session, choose **Continue conversation** or **New conversation**. Continuing opens a linked session in its current workspace and prepares the latest task draft. Existing composer content is preserved. A new conversation reuses the task branch. If the original workspace is on another branch, the plugin uses an existing worktree for the task branch or prepares one. For the first dispatch, select the workspace, enter the branch name, and choose the worktree and base branch.
 
    Extra instructions are appended after the generated brief (title, description, attachments, screenshots) under `【补充要求】`; they never replace the story text.
@@ -86,14 +86,14 @@ Credentials are written to DSH `credentials` (they can also come from the enviro
    **Nothing is sent automatically**: once the session opens, the brief and its attachments sit in the composer, and you send when you are ready.
 5. The panel refreshes the branch and session status once a minute. Temporary lookup failures show **Status unavailable**, and an incomplete draft can be retried in its original session.
 
-**Open** returns to the latest linked conversation and restores an unsent draft. When a session is reopened with draft text but no attachment chips, the plugin reattaches that requirement’s files and screenshots to the composer; it never sends them automatically. After creating a new conversation, the previous conversation remains available under **Continue conversation**.
+**Open session** in the detail sheet returns to the latest linked conversation and restores an unsent draft. When a session is reopened with draft text but no attachment chips, the plugin reattaches that requirement’s files and screenshots to the composer; it never sends them automatically. After creating a new conversation, the previous conversation remains available under **Continue conversation**.
 
 ## Data and failure modes
 
 - Settings: `~/.dsh/task-hub/settings.json`; dispatch records: `~/.dsh/task-hub/state.json`.
 - Records are keyed by `source:id` (e.g. `zentao:task-31`), so items from different systems that share an ID never overwrite each other. Older TAPD records keep working under their original IDs.
 - In-place dispatch uses Smart Checkout by default. A clean workspace is required when Smart Checkout is disabled.
-- Dispatch saves the session record before preparing a draft or sending a prompt. Retry draft preparation from the task card. Legacy direct-send retries reuse the original session and prompt request ID.
+- Dispatch saves the session record before preparing a draft or sending a prompt. Choose **Retry draft** in the detail sheet if draft preparation fails. Legacy direct-send retries reuse the original session and prompt request ID.
 - An existing worktree of the same name sitting on another branch is reported as a conflict — it is never force-changed.
 - All sources can show results from one tracker when the other tracker fails. The panel also reports individual TAPD project failures.
 

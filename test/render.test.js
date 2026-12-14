@@ -537,7 +537,15 @@ test('first dispatch defaults to Smart Checkout even with old settings and prese
   button('close').props.onClick()
   assert.ok(button('storagePreview'))
   button('cancel').props.onClick()
-  assert.ok(nodes().some((node) => node.type === 'button' && node.props.children?.[1] === 'newSession'))
+  const card = () => nodes().find((node) => node.props?.className === 'tt-card')
+  assert.equal(card().type, 'button')
+  assert.equal(card().props['aria-haspopup'], 'dialog')
+  assert.equal(button('dispatch'), undefined)
+  assert.ok(!nodes().some((node) => node.type === 'button' && node.props.children?.[1] === 'newSession'))
+  values[1].stories = [{ ...story, dispatch: { sessionId: 's1', branch: 'issue_3', draftWaiting: true } }]
+  assert.match(render(card()), /draftWaiting.*issue_3/)
+  assert.equal(expand(card()).filter((node) => node.type === 'button').length, 1)
+  values[1].stories = [story]
   assert.equal(button('listView'), undefined)
   assert.equal(button('boardView'), undefined)
   const releaseColumn = () => nodes().find((node) => node.type === 'h2' && node.props.children[0] === '已发布')
@@ -551,10 +559,19 @@ test('first dispatch defaults to Smart Checkout even with old settings and prese
   expand(searchControl()).find((node) => node.type === 'button').props.onClick()
   assert.equal(searchInput().props.autoFocus, true)
   searchInput().props.onChange({ target: { value: '没有匹配的任务' } })
-  assert.equal(button('dispatch'), undefined)
+  assert.equal(card(), undefined)
   assert.equal(releaseColumn(), undefined)
   searchInput().props.onKeyDown({ key: 'Escape', preventDefault() {} })
   assert.equal(searchInput(), undefined)
+  let request
+  testContext.mock.method(globalThis, 'fetch', async (url, init) => {
+    request = { url, body: JSON.parse(init.body) }
+    return Response.json({ ok: true, value: { story } })
+  })
+  await card().props.onClick()
+  assert.equal(request.url, '/api/task-hub/story')
+  assert.equal(request.body.storyId, story.id)
+  assert.ok(nodes().some((node) => node.type === 'button' && node.props.children?.[1] === 'newSession'))
   button('dispatch').props.onClick()
   const dialog = nodes()
   assert.equal(dialog.find((node) => node.props?.className === 'tt-chip tt-chip-id').props.children, '#3')
@@ -567,11 +584,6 @@ test('first dispatch defaults to Smart Checkout even with old settings and prese
   checkoutOption('dispatchWorktree').props.onChange({ target: { checked: false } })
   assert.equal(checkoutOption('smartCheckout').props.checked, true)
   dialog.find((node) => node.props?.className === 'tt-input tt-input-key').props.onChange({ target: { value: 'issue_3' } })
-  let request
-  testContext.mock.method(globalThis, 'fetch', async (url, init) => {
-    request = { url, body: JSON.parse(init.body) }
-    return Response.json({ ok: true, value: {} })
-  })
   button('dispatchConfirm').props.onClick()
   assert.equal(request.url, '/api/task-hub/dispatch')
   assert.deepEqual(request.body.story, story)
@@ -1011,7 +1023,7 @@ test('requirement detail rendering preserves styled paragraphs and semantic tabl
   assert.match(render(body), /<tbody><tr><td><strong>体积<\/strong><\/td><\/tr><\/tbody>/)
 })
 
-test('requirement detail highlights source fields and shares the card session actions', () => {
+test('requirement detail highlights source fields and provides session actions', () => {
   const { StoryDetailModal } = globalThis.__taskHubBundle.factory(() => fakeReact()).__test
   const story = {
     id: '101', name: '卡航合单', source: 'tapd', status: 'planning', vStatus: '新建(需求设计中)',
@@ -1044,6 +1056,12 @@ test('requirement detail highlights source fields and shares the card session ac
   assert.equal(button(missing, 'openSession'), undefined)
   assert.ok(button(missing, 'redispatch'))
   assert.equal(button(missing, 'syncRequirement').props.disabled, true)
+  const pending = expand(StoryDetailModal({
+    ...props, onBackfill: (entry) => calls.push(entry), story: { ...story, dispatch: { ...story.dispatch, draftPending: true } },
+  }))
+  assert.equal(button(pending, 'openSession'), undefined)
+  button(pending, 'retryDraft').props.onClick()
+  assert.equal(calls.at(-1).dispatch.draftPending, true)
 })
 
 test('composer dock retries transient failures and discards stale retries on session changes', async (t) => {
